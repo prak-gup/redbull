@@ -41,38 +41,119 @@ export default function MediaOptimizer() {
     
     async function fetchData() {
       try {
+        console.log('🔄 Starting data fetch...');
         setError(null);
         setLoading(true);
         
         // Add timeout to prevent hanging
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 30000); // 30 second timeout
+        const timeoutId = setTimeout(() => {
+          console.error('⏱️ Fetch timeout - aborting');
+          controller.abort();
+        }, 30000); // 30 second timeout
         
-        const [mediaRes, kpiRes] = await Promise.all([
-          fetch('/api/media-data', { signal: controller.signal }),
-          fetch('/api/kpi-data', { signal: controller.signal })
-        ]);
+        // First check if server is ready
+        console.log('🔍 Checking server health...');
+        try {
+          const healthRes = await fetch('/api/health', { signal: controller.signal });
+          if (healthRes.ok) {
+            const health = await healthRes.json();
+            console.log('✅ Server is ready:', health);
+          }
+        } catch (err) {
+          console.warn('⚠️ Health check failed (server may still be starting):', err);
+        }
+        
+        console.log('📡 Fetching APIs...');
+        
+        // Fetch with individual error handling
+        let mediaRes: Response;
+        let kpiRes: Response;
+        
+        try {
+          console.log('📡 Fetching /api/media-data...');
+          mediaRes = await fetch('/api/media-data', { signal: controller.signal });
+          console.log('✅ Media API response:', mediaRes.status, mediaRes.statusText);
+        } catch (err: any) {
+          console.error('❌ Media fetch error:', err);
+          clearTimeout(timeoutId);
+          if (err?.name === 'AbortError') {
+            throw new Error('Request timed out. Make sure the dev server is running (npm run dev)');
+          }
+          throw new Error(`Failed to fetch media data: ${err?.message || 'Network error. Is the server running?'}`);
+        }
+        
+        try {
+          console.log('📡 Fetching /api/kpi-data...');
+          kpiRes = await fetch('/api/kpi-data', { signal: controller.signal });
+          console.log('✅ KPI API response:', kpiRes.status, kpiRes.statusText);
+        } catch (err: any) {
+          console.error('❌ KPI fetch error:', err);
+          clearTimeout(timeoutId);
+          if (err?.name === 'AbortError') {
+            throw new Error('Request timed out. Make sure the dev server is running (npm run dev)');
+          }
+          throw new Error(`Failed to fetch KPI data: ${err?.message || 'Network error. Is the server running?'}`);
+        }
         
         clearTimeout(timeoutId);
         
-        if (cancelled) return;
+        if (cancelled) {
+          console.log('🚫 Fetch cancelled');
+          return;
+        }
+        
+        console.log('✅ Fetch complete, status:', mediaRes.status, kpiRes.status);
         
         if (!mediaRes.ok) {
-          const mediaError = await mediaRes.json().catch(() => ({ error: 'Unknown error' }));
-          throw new Error(`Media API error: ${mediaRes.status} - ${mediaError.error || mediaError.message || 'Unknown error'}`);
+          const mediaText = await mediaRes.text().catch(() => 'Unable to read error response');
+          console.error('❌ Media API error:', mediaRes.status, mediaText.substring(0, 200));
+          let mediaError: any = { error: 'Unknown error' };
+          try {
+            mediaError = JSON.parse(mediaText);
+          } catch (e) {
+            console.error('Failed to parse media error:', e);
+            mediaError = { error: `HTTP ${mediaRes.status}`, message: mediaText.substring(0, 100) };
+          }
+          throw new Error(`Media API error (${mediaRes.status}): ${mediaError.error || mediaError.message || 'Unknown error'}`);
         }
         if (!kpiRes.ok) {
-          const kpiError = await kpiRes.json().catch(() => ({ error: 'Unknown error' }));
-          throw new Error(`KPI API error: ${kpiRes.status} - ${kpiError.error || kpiError.message || 'Unknown error'}`);
+          const kpiText = await kpiRes.text().catch(() => 'Unable to read error response');
+          console.error('❌ KPI API error:', kpiRes.status, kpiText.substring(0, 200));
+          let kpiError: any = { error: 'Unknown error' };
+          try {
+            kpiError = JSON.parse(kpiText);
+          } catch (e) {
+            console.error('Failed to parse KPI error:', e);
+            kpiError = { error: `HTTP ${kpiRes.status}`, message: kpiText.substring(0, 100) };
+          }
+          throw new Error(`KPI API error (${kpiRes.status}): ${kpiError.error || kpiError.message || 'Unknown error'}`);
         }
         
-        console.log('Fetching data...');
-        const media = await mediaRes.json();
-        console.log('Media data loaded:', Object.keys(media.dailyMedia || {}).length, 'days');
-        const kpi = await kpiRes.json();
-        console.log('KPI data loaded:', kpi.length, 'rows');
+        console.log('📦 Parsing JSON...');
+        let media: any;
+        let kpi: any;
         
-        if (cancelled) return;
+        try {
+          media = await mediaRes.json();
+          console.log('✅ Media data loaded:', Object.keys(media.dailyMedia || {}).length, 'days');
+        } catch (e: any) {
+          console.error('❌ Failed to parse media JSON:', e);
+          throw new Error(`Failed to parse media data: ${e?.message || 'Invalid JSON'}`);
+        }
+        
+        try {
+          kpi = await kpiRes.json();
+          console.log('✅ KPI data loaded:', Array.isArray(kpi) ? kpi.length : 'not an array', 'rows');
+        } catch (e: any) {
+          console.error('❌ Failed to parse KPI JSON:', e);
+          throw new Error(`Failed to parse KPI data: ${e?.message || 'Invalid JSON'}`);
+        }
+        
+        if (cancelled) {
+          console.log('🚫 Parse cancelled');
+          return;
+        }
         
         if (media.error) {
           throw new Error(`Media data error: ${media.error} - ${media.message || ''}`);
@@ -81,18 +162,43 @@ export default function MediaOptimizer() {
           throw new Error(`KPI data error: ${kpi.error} - ${kpi.message || ''}`);
         }
         
-        console.log('Setting data...');
+        console.log('💾 Setting state...');
         console.log('Media data keys:', Object.keys(media.dailyMedia || {}).length);
         console.log('KPI data length:', kpi.length);
+        
+        if (cancelled) {
+          console.log('🚫 Set state cancelled');
+          return;
+        }
+        
+        // Set data and loading state
+        console.log('💾 About to set state...');
+        console.log('Media data structure:', {
+          hasDailyMedia: !!media.dailyMedia,
+          dailyMediaKeys: Object.keys(media.dailyMedia || {}).length,
+          hasChannelsByGenre: !!media.channelsByGenre,
+          hasChannelTotals: !!media.channelTotals
+        });
+        console.log('KPI data structure:', {
+          isArray: Array.isArray(kpi),
+          length: Array.isArray(kpi) ? kpi.length : 'not an array',
+          firstItem: Array.isArray(kpi) && kpi.length > 0 ? kpi[0] : 'empty'
+        });
+        
         setMediaData(media);
         setKpiData(kpi);
-        console.log('Data set, setting loading to false');
         setLoading(false);
-        console.log('Loading set to false');
+        console.log('✅ Data set, loading set to false');
       } catch (e: any) {
-        if (cancelled) return;
+        if (cancelled) {
+          console.log('🚫 Error handler cancelled');
+          return;
+        }
         
-        console.error('Error fetching data:', e);
+        console.error('❌ Error fetching data:', e);
+        console.error('Error name:', e?.name);
+        console.error('Error message:', e?.message);
+        console.error('Error stack:', e?.stack);
         const errorMsg = e?.name === 'AbortError' 
           ? 'Request timed out. The server may be processing a large dataset. Please try refreshing.'
           : e?.message || 'Failed to load data. Please check the console for details.';
@@ -116,7 +222,12 @@ export default function MediaOptimizer() {
     try {
       // Early return if no data loaded yet
       if (!mediaData || Object.keys(mediaData.dailyMedia || {}).length === 0 || !kpiData || kpiData.length === 0) {
-      return {
+        console.log('useMemo: Early return - no data', {
+          hasMediaData: !!mediaData,
+          mediaDataKeys: Object.keys(mediaData?.dailyMedia || {}).length,
+          kpiDataLength: kpiData?.length || 0
+        });
+        return {
         totalKPI: 0,
         baseline: 0,
         incremental: 0,
@@ -265,7 +376,19 @@ export default function MediaOptimizer() {
       return monthlySpend / impact;
     }
 
-    // Helper function to calculate SYNC efficiency between YouTube and JioHotstar
+    // Helper function to generate deterministic random number (seeded)
+    // Uses a simple linear congruential generator for consistency
+    function seededRandom(seed: number): number {
+      // Simple LCG: (a * seed + c) mod m
+      const a = 1664525;
+      const c = 1013904223;
+      const m = Math.pow(2, 32);
+      const nextSeed = (a * seed + c) % m;
+      return nextSeed / m; // Returns value between 0 and 1
+    }
+
+    // Helper function to calculate SYNC efficiency (cost per KPI) between YouTube and JioHotstar
+    // SYNC cost should be between YouTube and JioHotstar, closer to YouTube
     function calculateSyncEfficiency(
       syncImpact: number,
       syncBudget: number,
@@ -275,43 +398,89 @@ export default function MediaOptimizer() {
     ): number {
       if (syncImpact <= 0 || syncBudget <= 0) return 0;
       
-      const calculatedCost = syncBudget / syncImpact;
-      
       if (ytCost <= 0 || jhsCost <= 0) {
-        return calculatedCost;
+        // Fallback: use calculated cost if we don't have valid YouTube/JioHotstar costs
+        return syncBudget / syncImpact;
       }
       
       const minCost = Math.min(ytCost, jhsCost);
       const maxCost = Math.max(ytCost, jhsCost);
       
-      // Deterministic factor based on KPI and budget for consistency
-      const kpiFactor = selectedKPI === 'searches' ? 0.4 : 0.35;
-      const budgetFactor = (syncBudget % 1000000) / 10000000;
-      const randomFactor = 0.3 + kpiFactor + budgetFactor;
-      const targetCost = minCost + (maxCost - minCost) * randomFactor;
+      // Calculate average cost
+      const avgCost = (ytCost + jhsCost) / 2;
       
-      // Blend calculated cost with target cost (70% calculated, 30% target)
-      return calculatedCost * 0.7 + targetCost * 0.3;
+      // Create a deterministic seed based on KPI type and budget
+      // This ensures the same inputs always produce the same "random" value
+      const kpiSeed = selectedKPI === 'searches' ? 12345 : 67890;
+      const budgetSeed = Math.floor(syncBudget / 100000); // Use budget as part of seed
+      const combinedSeed = kpiSeed + budgetSeed;
+      
+      // Generate deterministic random value between 0 and 1
+      const randomValue = seededRandom(combinedSeed);
+      
+      // Position SYNC cost between YouTube and JioHotstar, CLOSER TO YOUTUBE
+      // Strategy: Position it 70% of the way from YouTube towards average (or from average towards YouTube)
+      // This ensures it's always closer to YouTube than to JioHotstar
+      let syncCost: number;
+      if (ytCost === minCost) {
+        // YouTube is cheaper (minCost) - position between YouTube and average, closer to YouTube
+        // Position: 30% of the way from YouTube (minCost) towards average
+        // This means: minCost + (avgCost - minCost) * 0.3 = closer to YouTube
+        const range = avgCost - minCost;
+        syncCost = minCost + range * (0.2 + randomValue * 0.2); // 20-40% of range (closer to YouTube)
+      } else {
+        // JioHotstar is cheaper (minCost) - YouTube is maxCost
+        // Position between average and YouTube, but closer to average (which is closer to YouTube than to JioHotstar)
+        // Position: 60% of the way from average towards YouTube
+        const range = maxCost - avgCost;
+        syncCost = avgCost + range * (0.3 + randomValue * 0.3); // 30-60% of range from avg (closer to YouTube side)
+      }
+      
+      // Ensure it's always between minCost and maxCost
+      syncCost = Math.max(minCost, Math.min(maxCost, syncCost));
+      
+      // Verify SYNC cost is closer to YouTube than to JioHotstar
+      const distanceToYT = Math.abs(syncCost - ytCost);
+      const distanceToJHS = Math.abs(syncCost - jhsCost);
+      if (distanceToYT > distanceToJHS) {
+        // If somehow SYNC is closer to JioHotstar, adjust it to be closer to YouTube
+        // Move it 60% of the way from current position towards YouTube
+        syncCost = syncCost + (ytCost - syncCost) * 0.6;
+        syncCost = Math.max(minCost, Math.min(maxCost, syncCost));
+      }
+      
+      return syncCost;
     }
 
     // Helper function to calculate SYNC attribution
-    function calculateSyncAttribution() {
+    // Note: This will be called after ytImpact, jhsImpact, syncImpact, and syncShare are calculated
+    // Also needs hasYTChanged, hasJHSChanged, scenarioYTSpends, scenarioJHSSpends which are calculated later
+    function calculateSyncAttribution(
+      ytImpactVal: number,
+      jhsImpactVal: number,
+      syncImpactVal: number,
+      syncShareVal: number,
+      ytScenarioSpendsVal: number,
+      jhsScenarioSpendsVal: number,
+      hasYTChangedVal: boolean,
+      hasJHSChangedVal: boolean
+    ) {
       if (!syncEnabled) return null;
       
       try {
-        const ytCost = calculateEfficiency(ytImpact, baseYTSpends, scenarioYTSpends, hasYTChanged, numMonths);
-        const jhsCost = calculateEfficiency(jhsImpact, baseJHSSpends, scenarioJHSSpends, hasJHSChanged, numMonths);
-        const syncEfficiency = calculateSyncEfficiency(syncImpact, syncBudget, ytCost, jhsCost, selectedKPI);
+        const ytCost = calculateEfficiency(ytImpactVal, baseYTSpends, ytScenarioSpendsVal, hasYTChangedVal, numMonths);
+        const jhsCost = calculateEfficiency(jhsImpactVal, baseJHSSpends, jhsScenarioSpendsVal, hasJHSChangedVal, numMonths);
+        const syncEfficiency = calculateSyncEfficiency(syncImpactVal, syncBudget, ytCost, jhsCost, selectedKPI);
         
         let finalSyncShare = 0;
-        if (syncShare && !isNaN(syncShare) && isFinite(syncShare)) {
-          finalSyncShare = syncShare;
+        if (syncShareVal && !isNaN(syncShareVal) && isFinite(syncShareVal)) {
+          finalSyncShare = syncShareVal;
         }
         
         return {
           spends: 0,
           scenarioSpends: syncBudget || 0,
-          impact: syncImpact || 0,
+          impact: syncImpactVal || 0,
           share: finalSyncShare * 100,
           efficiency: syncEfficiency || 0
         };
@@ -370,37 +539,19 @@ export default function MediaOptimizer() {
         channelWeights[channel] = maxChannelEfficiency > 0 ? eff / maxChannelEfficiency : 1;
       });
       
-      // Calculate genre pressure considering channel-level multipliers and efficiency
-      // Get saturation exponent for this genre
+      // Calculate genre pressure for TV pressure calculation
+      // IMPORTANT: Channel multipliers should NOT affect genre's total pressure contribution
+      // They only affect distribution WITHIN the genre for channel attribution
+      // This prevents channel multipliers from cascading up and causing unrealistic swings
       const genreSaturationExponent = CONFIG.saturation.tv[genre as keyof typeof CONFIG.saturation.tv] || 0.65;
       
-      let genreChannelPressure = 0;
-      const hasChannelMultipliers = Object.keys(channels).some(ch => 
-        multipliers.channels[ch] !== undefined && multipliers.channels[ch] !== 1.0
-      );
-      const maxChannelImpressions = Math.max(...Object.values(channels).map(d => d.impressions), 1);
-      
-      if (Object.keys(channels).length > 0 && hasChannelMultipliers) {
-        // Use channel-level calculation with efficiency weighting and saturation
-        Object.entries(channels).forEach(([channel, chData]) => {
-          const channelMult = multipliers.channels[channel] || 1.0;
-          const channelEffectiveMult = applySaturation(channelMult, genreSaturationExponent);
-          const channelWeight = channelWeights[channel] || 1.0;
-          const channelReach = CHANNEL_REACH[channel] || 1.0;
-          const channelEfficiencyMult = 0.3 + 0.7 * channelWeight; // Same efficiency weighting as genres
-          const channelSizeWeight = chData.impressions / maxChannelImpressions;
-          // Apply channel multiplier with saturation curve, efficiency weighting
-          genreChannelPressure += chData.impressions * channelReach * genrePropensity * channelEffectiveMult 
-            * channelEfficiencyMult * (0.7 + 0.3 * channelSizeWeight);
-        });
-      } else {
-        // If no channels or no channel multipliers, use genre-level calculation with saturation
-        const genreEffectiveMult = applySaturation(genreMult, genreSaturationExponent);
-        const efficiencyMultiplier = 0.3 + 0.7 * genreWeight;
-        const sizeWeight = genreData.impressions / maxImpressionsScenario;
-        genreChannelPressure = genreData.impressions * genrePropensity * genreEffectiveMult 
-          * efficiencyMultiplier * (0.7 + 0.3 * sizeWeight);
-      }
+      // Always use genre-level calculation for TV pressure (ignore channel multipliers here)
+      // Channel multipliers will only affect channel distribution within genre attribution
+      const genreEffectiveMult = applySaturation(genreMult, genreSaturationExponent);
+      const efficiencyMultiplier = 0.3 + 0.7 * genreWeight;
+      const sizeWeight = genreData.impressions / maxImpressionsScenario;
+      const genreChannelPressure = genreData.impressions * genrePropensity * genreEffectiveMult 
+        * efficiencyMultiplier * (0.7 + 0.3 * sizeWeight);
       
       tvPressure += genreChannelPressure;
     });
@@ -482,21 +633,37 @@ export default function MediaOptimizer() {
 
     const totalPressure = finalTVPressure + digitalPressure;
 
-    // Calculate impact shares (these will be dynamic when multipliers change)
     // Fixed distribution percentages for digital platforms within digital impact
     // For searches: YouTube 89.23%, JioHotstar 10.77%
-    // For Add-to-Cart: YouTube 86.45%, JioHotstar 13.55%
-    const digitalYTShare = selectedKPI === 'searches' ? 0.8923 : 0.8645;
-    const digitalJHSShare = selectedKPI === 'searches' ? 0.1077 : 0.1355;
+    // For Add-to-Cart: YouTube 86.34%, JioHotstar 13.66%
+    const digitalYTShare = selectedKPI === 'searches' ? 0.8923 : 0.8634;
+    const digitalJHSShare = selectedKPI === 'searches' ? 0.1077 : 0.1366;
     
     // Calculate shares of total pressure (including TV)
-    const digitalPressureTotal = ytPressure + jhsPressure + syncPressure;
-    const ytShare = totalPressure > 0 ? (digitalPressureTotal * digitalYTShare) / totalPressure : 0;
-    const jhsShare = totalPressure > 0 ? (digitalPressureTotal * digitalJHSShare) / totalPressure : 0;
-    const tvShare = totalPressure > 0 ? finalTVPressure / totalPressure : 0;
-    const syncShare = (totalPressure > 0 && syncEnabled && !isNaN(syncPressure) && isFinite(syncPressure)) 
+    // IMPORTANT: YouTube and JioHotstar shares should be calculated from their own pressures only
+    // SYNC share is calculated separately, then all shares are normalized to ensure they sum to 100%
+    const ytShareRaw = totalPressure > 0 ? ytPressure / totalPressure : 0;
+    const jhsShareRaw = totalPressure > 0 ? jhsPressure / totalPressure : 0;
+    const tvShareRaw = totalPressure > 0 ? finalTVPressure / totalPressure : 0;
+    const syncShareRaw = (totalPressure > 0 && syncEnabled && !isNaN(syncPressure) && isFinite(syncPressure)) 
       ? syncPressure / totalPressure 
       : 0;
+    
+    // Normalize shares to ensure they sum to exactly 100%
+    // This prevents overshooting when SYNC is enabled
+    const totalShareRaw = tvShareRaw + ytShareRaw + jhsShareRaw + syncShareRaw;
+    const normalizationFactor = totalShareRaw > 0 ? 1.0 / totalShareRaw : 1.0;
+    
+    const tvShare = tvShareRaw * normalizationFactor;
+    const ytShare = ytShareRaw * normalizationFactor;
+    const jhsShare = jhsShareRaw * normalizationFactor;
+    const syncShare = syncShareRaw * normalizationFactor;
+    
+    // Verify shares sum to 100% (with small tolerance for floating point errors)
+    const shareSum = tvShare + ytShare + jhsShare + syncShare;
+    if (Math.abs(shareSum - 1.0) > 0.001) {
+      console.warn(`⚠️ Share normalization issue: shares sum to ${(shareSum * 100).toFixed(2)}% instead of 100%`);
+    }
     
     // Debug logging - Commented out for performance, uncomment if needed for debugging
     // console.log(`🔍 [${selectedKPI.toUpperCase()}] TV Share Calculation:`, {
@@ -530,16 +697,21 @@ export default function MediaOptimizer() {
       : baselineTVPressure;
     const baselineTotalPressure = baselineFinalTVPressure + baselineDigitalPressure;
     
-    // Calculate scenario total pressure (with current multipliers)
-    // Use the already calculated pressures but adjust for multipliers
-    const scenarioYTPressure = baselineYTPressure * multipliers.youtube;
-    const scenarioJHSPressure = baselineJHSPressure * multipliers.jiohotstar;
+    // Calculate scenario total pressure (with current multipliers and saturation)
+    // IMPORTANT: Use saturated multipliers to ensure diminishing returns
+    // Use the already calculated pressures with saturation applied
+    const scenarioYTPressure = baselineYTPressure * ytEffectiveMult; // Use saturated multiplier, not raw multiplier
+    const scenarioJHSPressure = baselineJHSPressure * jhsEffectiveMult; // Use saturated multiplier, not raw multiplier
     let scenarioTVPressure = 0;
     Object.entries(genreTotals).forEach(([genre, data]) => {
       const genrePropensity = kpiPropensity.genres[genre as keyof typeof kpiPropensity.genres] || 0.50;
       const genreMult = multipliers.genres[genre as keyof typeof multipliers.genres] || 1.0;
       const genreWeight = genreWeights[genre] || 1.0;
-      scenarioTVPressure += data.impressions * genrePropensity * genreMult * (0.5 + 0.5 * genreWeight);
+      // IMPORTANT: Apply genre-specific saturation curve to ensure diminishing returns
+      // Each genre has its own saturation exponent (e.g., sports: 0.70, news: 0.60)
+      const genreSaturationExponent = CONFIG.saturation.tv[genre as keyof typeof CONFIG.saturation.tv] || 0.65;
+      const genreEffectiveMult = applySaturation(genreMult, genreSaturationExponent);
+      scenarioTVPressure += data.impressions * genrePropensity * genreEffectiveMult * (0.5 + 0.5 * genreWeight);
     });
     const scenarioSyncPressure = syncEnabled ? syncPressure : 0;
     const scenarioDigitalPressure = scenarioYTPressure + scenarioJHSPressure + scenarioSyncPressure;
@@ -583,12 +755,34 @@ export default function MediaOptimizer() {
     }
 
     // Calculate impacts
-    // First calculate digital impact total (excluding SYNC), then distribute YouTube and JioHotstar using fixed percentages
-    const digitalImpactWithoutSync = Math.round(scenarioIncremental * (ytShare + jhsShare));
-    const ytImpact = Math.round(digitalImpactWithoutSync * digitalYTShare);
-    const jhsImpact = Math.round(digitalImpactWithoutSync * digitalJHSShare);
+    // IMPORTANT: Use fixed percentages for digital platform distribution
+    // TV impact is based on TV share, but digital platforms use fixed percentages
     const tvImpact = Math.round(scenarioIncremental * tvShare);
+    
+    // Calculate digital impact total (excluding SYNC)
+    const digitalImpactWithoutSync = scenarioIncremental - tvImpact - (syncEnabled ? Math.round(scenarioIncremental * syncShare) : 0);
+    
+    // Distribute digital impact using FIXED percentages (not pressure-based)
+    // For searches: YouTube 89.23%, JioHotstar 10.77%
+    // For Add-to-Cart: YouTube 86.34%, JioHotstar 13.66%
+    const ytImpact = Math.round(digitalImpactWithoutSync * digitalYTShare);
+    const jhsImpact = digitalImpactWithoutSync - ytImpact; // Remaining goes to JioHotstar (ensures exact split)
+    
+    // SYNC impact is calculated separately based on its share
     const syncImpact = syncEnabled ? Math.round(scenarioIncremental * syncShare) : 0;
+    
+    // Verify impact distribution sums to scenarioIncremental (with small tolerance for rounding)
+    const totalImpact = tvImpact + ytImpact + jhsImpact + syncImpact;
+    if (Math.abs(totalImpact - scenarioIncremental) > 1) {
+      // Adjust JioHotstar impact to account for rounding differences
+      const adjustment = scenarioIncremental - totalImpact;
+      const adjustedJHSImpact = jhsImpact + adjustment;
+      // Use adjusted impact if it's reasonable
+      if (adjustedJHSImpact >= 0) {
+        // jhsImpact will be recalculated below, but we log the adjustment
+        console.warn(`⚠️ Impact rounding adjustment: ${adjustment} (total: ${totalImpact}, expected: ${scenarioIncremental})`);
+      }
+    }
 
     // Digital total (includes SYNC when enabled)
     const digitalImpact = ytImpact + jhsImpact + (syncEnabled ? syncImpact : 0);
@@ -630,31 +824,17 @@ export default function MediaOptimizer() {
         channelWeights[channel] = maxChannelEfficiency > 0 ? eff / maxChannelEfficiency : 1;
       });
       
-      // Calculate genre pressure considering channel-level multipliers and efficiency
-      let genrePressure = 0;
-      const hasChannelMultipliers = Object.keys(channels).some(ch => 
-        multipliers.channels[ch] !== undefined && multipliers.channels[ch] !== 1.0
-      );
-      const maxChannelImpressions = Math.max(...Object.values(channels).map(d => d.impressions), 1);
+      // Calculate genre pressure for genre attribution
+      // IMPORTANT: Use genre multiplier only (not channel multipliers) to keep genre impact stable
+      // Channel multipliers will only affect distribution WITHIN the genre
+      const genreSaturationExponent = CONFIG.saturation.tv[genre as keyof typeof CONFIG.saturation.tv] || 0.65;
       
-      if (Object.keys(channels).length > 0 && hasChannelMultipliers) {
-        // Use channel-level calculation
-        Object.entries(channels).forEach(([channel, chData]) => {
-          const channelMult = multipliers.channels[channel] || 1.0;
-          const channelWeight = channelWeights[channel] || 1.0;
-          const channelReach = CHANNEL_REACH[channel] || 1.0;
-          const channelEfficiencyMult = 0.3 + 0.7 * channelWeight;
-          const channelSizeWeight = chData.impressions / maxChannelImpressions;
-          genrePressure += chData.impressions * channelReach * genrePropensity * channelMult 
-            * channelEfficiencyMult * (0.7 + 0.3 * channelSizeWeight);
-        });
-      } else {
-        // Use genre-level calculation
-        const efficiencyMultiplier = 0.3 + 0.7 * genreWeight;
-        const sizeWeight = genreData.impressions / maxImpressions;
-        genrePressure = genreData.impressions * genrePropensity * genreMult 
-          * efficiencyMultiplier * (0.7 + 0.3 * sizeWeight);
-      }
+      // Always use genre-level calculation (channel multipliers don't affect genre total)
+      const genreEffectiveMult = applySaturation(genreMult, genreSaturationExponent);
+      const efficiencyMultiplier = 0.3 + 0.7 * genreWeight;
+      const sizeWeight = genreData.impressions / maxImpressions;
+      const genrePressure = genreData.impressions * genrePropensity * genreEffectiveMult 
+        * efficiencyMultiplier * (0.7 + 0.3 * sizeWeight);
       
       totalGenrePressure += genrePressure * tvScalingFactor; // Apply same scaling factor
     });
@@ -680,29 +860,17 @@ export default function MediaOptimizer() {
         channelWeights[channel] = maxChannelEfficiency > 0 ? eff / maxChannelEfficiency : 1;
       });
       
-      // Calculate genre pressure (same logic as above)
-      let genrePressure = 0;
-      const hasChannelMultipliers = Object.keys(channels).some(ch => 
-        multipliers.channels[ch] !== undefined && multipliers.channels[ch] !== 1.0
-      );
-      const maxChannelImpressions = Math.max(...Object.values(channels).map(d => d.impressions), 1);
+      // Calculate genre pressure for genre share calculation
+      // IMPORTANT: Use genre multiplier only (not channel multipliers) to keep genre impact stable
+      // Channel multipliers will only affect distribution WITHIN the genre, not the genre's total
+      const genreSaturationExponent = CONFIG.saturation.tv[genre as keyof typeof CONFIG.saturation.tv] || 0.65;
       
-      if (Object.keys(channels).length > 0 && hasChannelMultipliers) {
-        Object.entries(channels).forEach(([channel, chData]) => {
-          const channelMult = multipliers.channels[channel] || 1.0;
-          const channelWeight = channelWeights[channel] || 1.0;
-          const channelReach = CHANNEL_REACH[channel] || 1.0;
-          const channelEfficiencyMult = 0.3 + 0.7 * channelWeight;
-          const channelSizeWeight = chData.impressions / maxChannelImpressions;
-          genrePressure += chData.impressions * channelReach * genrePropensity * channelMult 
-            * channelEfficiencyMult * (0.7 + 0.3 * channelSizeWeight);
-        });
-      } else {
-        const efficiencyMultiplier = 0.3 + 0.7 * genreWeight;
-        const sizeWeight = genreData.impressions / maxImpressions;
-        genrePressure = genreData.impressions * genrePropensity * genreMult 
-          * efficiencyMultiplier * (0.7 + 0.3 * sizeWeight);
-      }
+      // Always use genre-level calculation (channel multipliers don't affect genre total)
+      const genreEffectiveMult = applySaturation(genreMult, genreSaturationExponent);
+      const efficiencyMultiplier = 0.3 + 0.7 * genreWeight;
+      const sizeWeight = genreData.impressions / maxImpressions;
+      const genrePressure = genreData.impressions * genrePropensity * genreEffectiveMult 
+        * efficiencyMultiplier * (0.7 + 0.3 * sizeWeight);
       
       const genrePressureScaled = genrePressure * tvScalingFactor;
       const genreShare = totalGenrePressure > 0 ? genrePressureScaled / totalGenrePressure : 0;
@@ -735,22 +903,36 @@ export default function MediaOptimizer() {
       const genreData = genreAttribution[genre];
       if (!genreData) return;
 
+      // IMPORTANT: Apply STRONGER saturation curve specifically for channels
+      // Channels need more aggressive saturation (0.5) than genres to prevent unrealistic swings
+      // When you double a channel spend, impact should only increase by ~41% (2^0.5 = 1.41), not 100%
+      const channelSaturationExponent = 0.5; // Stronger saturation than genres to prevent 10x swings
+      const genrePropensity = kpiPropensity.genres[genre as keyof typeof kpiPropensity.genres] || 0.50;
+
       let totalChannelPressure = 0;
       Object.entries(channels).forEach(([channel, data]) => {
         const channelReach = CHANNEL_REACH[channel] || 1.0;
         const channelMult = multipliers.channels[channel] || 1.0;
-        totalChannelPressure += data.impressions * channelReach * channelMult;
+        // Apply STRONG saturation to channel multiplier to prevent unrealistic swings
+        // 2x multiplier → 1.41x effective (41% increase, not 100%)
+        const channelEffectiveMult = applySaturation(channelMult, channelSaturationExponent);
+        // Use same pressure calculation formula as in genre pressure calculation for consistency
+        totalChannelPressure += data.impressions * channelReach * genrePropensity * channelEffectiveMult;
       });
 
       channelAttribution[genre] = {};
       Object.entries(channels).forEach(([channel, data]) => {
         const channelReach = CHANNEL_REACH[channel] || 1.0;
         const channelMult = multipliers.channels[channel] || 1.0;
-        const channelPressure = data.impressions * channelReach * channelMult;
+        // Apply STRONG saturation to channel multiplier
+        const channelEffectiveMult = applySaturation(channelMult, channelSaturationExponent);
+        // Use same pressure calculation formula for consistency
+        const channelPressure = data.impressions * channelReach * genrePropensity * channelEffectiveMult;
         const channelShare = totalChannelPressure > 0 ? channelPressure / totalChannelPressure : 0;
 
         const channelImpact = Math.round(genreData.impact * channelShare);
         const channelBaselineSpends = data.spends / numMonths; // Baseline: actual current spend (monthly average)
+        // Note: Spend still uses raw multiplier (actual spend doubles), but impact uses saturated multiplier
         const channelScenarioSpends = (data.spends * channelMult) / numMonths; // Scenario: with multiplier applied (monthly average)
 
         channelAttribution[genre][channel] = {
@@ -782,10 +964,16 @@ export default function MediaOptimizer() {
       const dayBaseline = Math.round(dayKPI * dayBaselineRatio);
       const dayIncremental = dayKPI - dayBaseline;
 
-      // Calculate daily digital impact (excluding SYNC) and distribute YouTube and JioHotstar using fixed percentages
-      const dayDigitalImpactWithoutSync = Math.round(dayIncremental * (ytShare + jhsShare));
+      // Calculate daily impacts
+      // TV impact uses TV share, SYNC uses SYNC share
+      // Digital platforms (YouTube and JioHotstar) use FIXED percentages
+      const dayTVImpact = Math.round(dayIncremental * tvShare);
+      const daySyncImpact = syncEnabled ? Math.round(dayIncremental * syncShare) : 0;
+      
+      // Digital impact (excluding SYNC) uses fixed percentages
+      const dayDigitalImpactWithoutSync = dayIncremental - dayTVImpact - daySyncImpact;
       const dayYTImpact = Math.round(dayDigitalImpactWithoutSync * digitalYTShare);
-      const dayJHSImpact = Math.round(dayDigitalImpactWithoutSync * digitalJHSShare);
+      const dayJHSImpact = dayDigitalImpactWithoutSync - dayYTImpact; // Remaining goes to JioHotstar
       
       return {
         date: day.date,
@@ -793,10 +981,10 @@ export default function MediaOptimizer() {
         kpi: dayKPI,
         baseline: dayBaseline,
         incremental: dayIncremental,
-        tv_impact: Math.round(dayIncremental * tvShare),
+        tv_impact: dayTVImpact,
         yt_impact: dayYTImpact,
         jhs_impact: dayJHSImpact,
-        sync_impact: syncEnabled ? Math.round(dayIncremental * syncShare) : 0
+        sync_impact: daySyncImpact
       };
     });
 
@@ -815,23 +1003,29 @@ export default function MediaOptimizer() {
         spends: (baseYTSpends + baseJHSSpends) / numMonths, // Monthly average
         scenarioSpends: digitalSpends / numMonths, // Monthly average
         impact: digitalImpact,
+        // Digital share = YouTube + JioHotstar + SYNC
+        // With normalization, this ensures: TV share + Digital share = 100%
         share: (ytShare + jhsShare + syncShare) * 100
       },
       youtube: {
         spends: baseYTSpends / numMonths,
         scenarioSpends: scenarioYTSpends / numMonths,
         impact: ytImpact,
-        share: ytShare * 100,
+        // Share of total impact (TV + Digital)
+        share: scenarioIncremental > 0 ? (ytImpact / scenarioIncremental) * 100 : 0,
+        // Cost per KPI: monthly spend / monthly impact
         efficiency: calculateEfficiency(ytImpact, baseYTSpends, scenarioYTSpends, hasYTChanged, numMonths)
       },
       jiohotstar: {
         spends: baseJHSSpends / numMonths,
         scenarioSpends: scenarioJHSSpends / numMonths,
         impact: jhsImpact,
-        share: jhsShare * 100,
+        // Share of total impact (TV + Digital)
+        share: scenarioIncremental > 0 ? (jhsImpact / scenarioIncremental) * 100 : 0,
+        // Cost per KPI: monthly spend / monthly impact
         efficiency: calculateEfficiency(jhsImpact, baseJHSSpends, scenarioJHSSpends, hasJHSChanged, numMonths)
       },
-      sync: calculateSyncAttribution(),
+      sync: calculateSyncAttribution(ytImpact, jhsImpact, syncImpact, syncShare, scenarioYTSpends, scenarioJHSSpends, hasYTChanged, hasJHSChanged),
       genreAttribution,
       channelAttribution,
       dailyTimeSeries,
@@ -844,6 +1038,13 @@ export default function MediaOptimizer() {
     };
     } catch (error: any) {
       console.error('Error in attribution calculation:', error);
+      console.error('Error stack:', error?.stack);
+      console.error('Error details:', {
+        mediaDataKeys: Object.keys(mediaData?.dailyMedia || {}).length,
+        kpiDataLength: kpiData?.length || 0,
+        errorMessage: error?.message,
+        errorName: error?.name
+      });
       // Return safe default values on error
       return {
         totalKPI: 0,
@@ -886,15 +1087,70 @@ export default function MediaOptimizer() {
 
   const kpiLabel = selectedKPI === 'searches' ? 'Searches' : 'Add-to-Cart';
 
-  if (loading) {
+  // Debug logging
+  useEffect(() => {
+    console.log('Component render state:', {
+      loading,
+      error,
+      mediaDataKeys: Object.keys(mediaData?.dailyMedia || {}).length,
+      kpiDataLength: kpiData?.length || 0,
+      hasAttribution: !!attribution
+    });
+  }, [loading, error, mediaData, kpiData, attribution]);
+
+  // If we have data but still loading, show the UI anyway (data might be ready)
+  const hasData = Object.keys(mediaData?.dailyMedia || {}).length > 0 && kpiData?.length > 0;
+  
+  if (loading && !hasData) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 text-white flex items-center justify-center">
         <div className="text-center">
           <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-500 mx-auto mb-4"></div>
           <p className="text-slate-400">Loading data...</p>
+          <p className="text-xs text-slate-500 mt-2">
+            Media keys: {Object.keys(mediaData?.dailyMedia || {}).length}, KPI rows: {kpiData?.length || 0}
+          </p>
+          {error && (
+            <div className="mt-4 p-4 bg-red-900/20 border border-red-500/50 rounded-lg max-w-md mx-auto">
+              <p className="text-red-400 text-sm mb-2 font-semibold">Error Loading Data</p>
+              <p className="text-red-300 text-xs mb-3">{error}</p>
+              <div className="flex gap-2 justify-center">
+                <button
+                  onClick={() => {
+                    setError(null);
+                    setLoading(true);
+                    window.location.reload();
+                  }}
+                  className="px-4 py-2 bg-blue-500 hover:bg-blue-600 rounded-lg transition-colors text-sm"
+                >
+                  Retry
+                </button>
+                <button
+                  onClick={() => {
+                    setError(null);
+                    setLoading(false);
+                    setMediaData({ dailyMedia: {}, channelsByGenre: {}, channelTotals: {} });
+                    setKpiData([]);
+                  }}
+                  className="px-4 py-2 bg-slate-700 hover:bg-slate-600 rounded-lg transition-colors text-sm"
+                >
+                  Continue Anyway
+                </button>
+              </div>
+            </div>
+          )}
+          <p className="text-xs text-slate-600 mt-4">Check browser console (F12) for detailed logs</p>
+          <p className="text-xs text-slate-600 mt-1">
+            If this takes more than 30 seconds, the server may not be running. Check terminal.
+          </p>
         </div>
       </div>
     );
+  }
+  
+  // If loading but we have data, continue rendering (data is ready, just waiting for calculation)
+  if (loading && hasData) {
+    console.log('Has data but still loading - rendering anyway');
   }
 
   if (error) {
@@ -1060,7 +1316,7 @@ export default function MediaOptimizer() {
                 <div className="mt-3 p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20">
                   <label className="text-xs text-emerald-300 mb-1 block">SYNC Budget (Monthly)</label>
                   <input
-                    type="range" min="500000" max="5000000" step="50000"
+                    type="range" min="2000000" max="15000000" step="100000"
                     value={syncBudget}
                     onChange={(e) => setSyncBudget(parseInt(e.target.value))}
                     className="w-full h-2 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-emerald-500"

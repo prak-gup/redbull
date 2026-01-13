@@ -45,7 +45,14 @@ export function processMediaData(csvString: string): ProcessedMediaData {
     
     const type = String(row.type || '').toLowerCase() || 'digital';
     const media = String(row.media || '').toLowerCase() || '';
-    const genre = classifyGenre(String(row.genre || media));
+    
+    // Use genre directly from CSV if it's a valid genre name, otherwise classify
+    const genreFromCSV = String(row.genre || '').toLowerCase().trim();
+    const validGenres = ['entertainment', 'movies', 'sports', 'music', 'comedy', 'news'];
+    const genre = validGenres.includes(genreFromCSV) 
+      ? genreFromCSV 
+      : classifyGenre(genreFromCSV || media);
+    
     const channel = normalizeChannelName(String(row.media || ''));
     const impressions = parseFloat(String(row.impressions || 0)) || 0;
     const spends = parseFloat(String(row.spends || 0)) || 0;
